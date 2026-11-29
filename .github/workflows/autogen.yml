@@ -5,9 +5,12 @@ on:
     types: [published]
   workflow_dispatch:
 
+env:
+  RELEASE_TAG: "0.0.1"
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
 
@@ -19,45 +22,78 @@ jobs:
         uses: robinraju/release-downloader@v1
         with:
           repository: ${{ github.repository }}
-          tag: "0.0.1"
+          tag: ${{ env.RELEASE_TAG }}
           fileName: "*.ipa"
           out-file-path: ipa-assets
           latest: false
 
       - name: Get info and build plists
         run: |
-          mkdir -p plists
-          for ipa in ipa-assets/*.ipa; do
-            echo "Processing $ipa"
-            tmp=$(mktemp -d)
-            unzip -p "$ipa" 'Payload/*.app/Info.plist' > "$tmp/Info.plist"
+          python3 - <<'PY'
+          import os, re, glob, zipfile, plistlib, sys
 
-            BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$tmp/Info.plist")
-            VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$tmp/Info.plist")
-            NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleDisplayName" "$tmp/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Print CFBundleName" "$tmp/Info.plist")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
 
-            IPA_FILENAME=$(basename "$ipa")
-            DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/0.0.1/$IPA_FILENAME"
-            SAFE_VERSION=$(echo "$VERSION" | sed 's/[^a-zA-Z0-9._-]/_/g')
-            PLIST_PATH="plists/${BUNDLE_ID}_${SAFE_VERSION}.plist"
+          os.makedirs("plists", exist_ok=True)
+          ipas = sorted(glob.glob("ipa-assets/*.ipa"))
+          if not ipas:
+              sys.exit(f"No IPA files found for tag {tag}.")
 
-            sed -e "s|ASSET_URL_PLACEHOLDER|$DOWNLOAD_URL|g" \
-                -e "s|BUNDLE_ID_PLACEHOLDER|${BUNDLE_ID}|g" \
-                -e "s|VERSION_PLACEHOLDER|${VERSION}|g" \
-                -e "s|NAME_PLACEHOLDER|${NAME}|g" \
-                template/body.plist > "$PLIST_PATH"
+          app_info = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
+          used = set()
 
-            echo "Successfully generated $PLIST_PATH"
-          done
+          for ipa in ipas:
+              print(f"Processing {ipa}")
+              with zipfile.ZipFile(ipa) as z:
+                  names = [n for n in z.namelist() if app_info.match(n)]
+                  if not names:
+                      sys.exit(f"Info.plist not found in {ipa}")
+                  info = plistlib.loads(z.read(min(names, key=len)))
+
+              bundle_id = info["CFBundleIdentifier"]
+              version = info["CFBundleShortVersionString"]
+              name = info.get("CFBundleDisplayName") or info.get("CFBundleName") or bundle_id
+
+              ipa_filename = os.path.basename(ipa)
+              download_url = f"https://github.com/{repo}/releases/download/{tag}/{ipa_filename}"
+              safe_version = re.sub(r"[^a-zA-Z0-9._-]", "_", version)
+
+              base = f"{bundle_id}_{safe_version}"
+              key = base
+              if key in used:
+                  i = 1
+                  while f"{base}_{i}" in used:
+                      i += 1
+                  key = f"{base}_{i}"
+              used.add(key)
+              plist_path = os.path.join("plists", f"{key}.plist")
+
+              manifest = {
+                  "items": [{
+                      "assets": [{"kind": "software-package", "url": download_url}],
+                      "metadata": {
+                          "bundle-identifier": bundle_id,
+                          "bundle-version": version,
+                          "kind": "software",
+                          "title": name,
+                      },
+                  }]
+              }
+              with open(plist_path, "wb") as f:
+                  plistlib.dump(manifest, f)
+              print(f"Successfully generated {plist_path}")
+          PY
 
       - name: Commit & push generated plists
         run: |
+          set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add plists/*.plist
           if git diff --cached --quiet; then
             echo "No new plists to commit."
           else
-            git commit -m "chore: add OTA plists for ${{ github.event.release.tag_name }}"
+            git commit -m "chore: add OTA plists for ${{ github.event.release.tag_name || env.RELEASE_TAG }}"
             git push
           fi
